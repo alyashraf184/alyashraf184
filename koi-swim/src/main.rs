@@ -76,7 +76,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let gif = encode_gif(&frames)?;
     let dir = PathBuf::from(output_dir);
     fs::create_dir_all(&dir)?;
-    fs::write(dir.join("koi.gif"), &gif)?;
+    fs::write(dir.join("pond.gif"), &gif)?;
     println!(
         "5 koi swimming for {}: {} frames, {} KB",
         lead.observed_on,
