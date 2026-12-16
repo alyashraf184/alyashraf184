@@ -23,7 +23,7 @@ jobs:
       - name: Draw a koi that always swims
         env:
           GH_TOKEN: ${{ github.token }}
-        run: cargo run --release --quiet --manifest-path koi-swim/Cargo.toml -- "${{ github.repository_owner }}" koi white
+        run: cargo run --release --quiet --manifest-path koi-swim/Cargo.toml -- "${{ github.repository_owner }}" koi
       - name: Commit the koi if it changed
         shell: bash
         run: |
