@@ -20,7 +20,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: koi-swim
-      - name: Draw a koi that always swims
+      - name: Draw five swimming koi
         env:
           GH_TOKEN: ${{ github.token }}
         run: cargo run --release --quiet --manifest-path koi-swim/Cargo.toml -- "${{ github.repository_owner }}" koi
