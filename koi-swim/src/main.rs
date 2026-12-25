@@ -4,7 +4,7 @@
 //! activity); four companions share its languages but get their own bodies, sizes,
 //! and patterns. Every koi always swims: each follows its own closed path, and the
 //! paths are searched so that no two koi ever come close, which also makes the GIF
-//! loop seamlessly. The day's date seeds the search, so the dance changes daily.
+//! loop seamlessly. The search starts from a fixed seed, so the dance stays the same.
 //!
 //! Usage: koi-swim LOGIN OUTPUT_DIR
 
@@ -20,9 +20,11 @@ use git_koi::render::{koi_spine_point_count, render_koi_on_trail};
 
 /// Native pond size; shown at one GIF pixel per native pixel.
 const POND_WIDTH: usize = 768;
-const POND_HEIGHT: usize = 320;
+const POND_HEIGHT: usize = 224;
 /// Two cruise loops: 16 seconds.
 const LOOP_FRAMES: u32 = 240;
+/// Picks the dance: any other number gives the koi different paths.
+const PATH_SEED: u64 = 1;
 
 /// The companions: body, and their share of the lead koi's contributions.
 const SCHOOL: [(KoiBody, f64); 5] = [
@@ -42,9 +44,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let today = chrono::Utc::now().date_naive();
     let snapshot = collect_account_snapshot(&GhCli, login, today).map_err(|e| e.to_string())?;
     let lead = derive_koi_development(&snapshot).map_err(|e| e.to_string())?;
-    let date_seed = lead.observed_on.to_string().bytes().fold(0u64, |h, b| {
-        h.wrapping_mul(0x100000001b3).wrapping_add(u64::from(b))
-    });
 
     let fish: Vec<Fish> = SCHOOL
         .iter()
@@ -59,7 +58,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let cruise = CruiseProgress::new();
-    let paths = plan_paths(&fish, &cruise, date_seed)?;
+    let paths = plan_paths(&fish, &cruise, PATH_SEED)?;
 
     let mut frames = Vec::with_capacity(LOOP_FRAMES as usize);
     for t in 0..LOOP_FRAMES {
@@ -78,8 +77,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("pond.gif"), &gif)?;
     println!(
-        "5 koi swimming for {}: {} frames, {} KB",
-        lead.observed_on,
+        "5 koi swimming: {} frames, {} KB",
         frames.len(),
         gif.len() / 1024
     );
@@ -236,82 +234,126 @@ struct PathParams {
     stroke_offset: u32,
 }
 
-/// Search, fish by fish, for paths that stay in the pond, turn gently, swim near the
-/// cruise pace, and keep every koi clear of every other in every frame.
+/// One route a koi could swim, with where its spine is through the loop.
+struct Candidate {
+    params: PathParams,
+    /// Spine points, head first, for every checked frame.
+    spines: Vec<Vec<[f64; 2]>>,
+}
+
+const CHECK_EVERY_FRAMES: usize = 2;
+const CHECK_STEP_PIXELS: f64 = 6.0;
+
+/// Find one path per koi so that all stay in the pond, turn gently, swim near the
+/// cruise pace, and keep clear of each other in every frame. Each koi first gets a pool
+/// of paths that are fine on their own; then a set that fits together is picked.
 fn plan_paths(fish: &[Fish], cruise: &CruiseProgress, seed: u64) -> Result<Vec<SwimPath>, Box<dyn Error>> {
-    const CHECK_EVERY_FRAMES: u32 = 2;
-    const CHECK_STEP_PIXELS: f64 = 6.0;
-    const GAP_PIXELS: f64 = 4.0;
-    // Lap speed in git-koi's cruise: about 4.6 px a frame for a full-size lap.
-    let target_length = 4.6 * f64::from(LOOP_FRAMES);
-    let frequencies: [[f64; 2]; 4] = [[1.0, 1.0], [1.0, 2.0], [2.0, 1.0], [2.0, 2.0]];
-    let mut rng = seed | 1;
-    for _attempt in 0..200 {
-        let mut placed: Vec<(SwimPath, Vec<Vec<[f64; 2]>>)> = Vec::new();
-        'fish: for f in fish {
-            let samples = (f.spine_points as f64 / CHECK_STEP_PIXELS).ceil() as usize + 1;
-            for _try in 0..4000 {
-                let freq = frequencies[(next(&mut rng) * frequencies.len() as f64) as usize];
-                let params = PathParams {
-                    center: [
-                        POND_WIDTH as f64 * (0.3 + 0.4 * next(&mut rng)),
-                        POND_HEIGHT as f64 * (0.4 + 0.2 * next(&mut rng)),
-                    ],
-                    amplitude: [
-                        POND_WIDTH as f64 * (0.12 + 0.3 * next(&mut rng)),
-                        POND_HEIGHT as f64 * (0.12 + 0.3 * next(&mut rng)),
-                    ],
-                    freq,
-                    phase: [TAU * next(&mut rng), TAU * next(&mut rng)],
-                    reverse: next(&mut rng) < 0.5,
-                    start_fraction: next(&mut rng),
-                    stroke_offset: (next(&mut rng) * f64::from(frame_count(Behavior::Cruise))) as u32,
-                };
-                let path = SwimPath::new(&params);
-                let ratio = path.length() / target_length;
-                if !(0.75..=1.3).contains(&ratio) || path.min_turn_radius() < 0.4 * f.spine_points as f64 {
-                    continue;
-                }
-                let mut spines = Vec::new();
-                let mut ok = true;
-                'frames: for t in (0..LOOP_FRAMES).step_by(CHECK_EVERY_FRAMES as usize) {
-                    let spine = path.spine(cruise, t, samples, CHECK_STEP_PIXELS);
-                    for p in &spine {
-                        if p[0] < f.reach
-                            || p[1] < f.reach
-                            || p[0] > POND_WIDTH as f64 - f.reach
-                            || p[1] > POND_HEIGHT as f64 - f.reach
-                        {
-                            ok = false;
-                            break 'frames;
-                        }
-                    }
-                    let frame_index = spines.len();
-                    for (other_index, (_, other_spines)) in placed.iter().enumerate() {
-                        let clearance = f.reach + fish[other_index].reach + GAP_PIXELS;
-                        for p in &spine {
-                            for q in &other_spines[frame_index] {
-                                if distance(*p, *q) < clearance {
-                                    ok = false;
-                                    break 'frames;
-                                }
-                            }
-                        }
-                    }
-                    spines.push(spine);
-                }
-                if ok {
-                    placed.push((path, spines));
-                    continue 'fish;
-                }
-            }
-            break;
-        }
-        if placed.len() == fish.len() {
-            return Ok(placed.into_iter().map(|(path, _)| path).collect());
+    const ROUNDS: usize = 40;
+    const POOL_SIZE: usize = 400;
+    let mut rng = seed;
+    for _round in 0..ROUNDS {
+        let pools: Vec<Vec<Candidate>> = fish
+            .iter()
+            .map(|f| (0..POOL_SIZE).map(|_| draw_candidate(f, cruise, &mut rng)).collect::<Result<_, _>>())
+            .collect::<Result<_, _>>()?;
+        let open = pools.iter().map(|pool| (0..pool.len()).collect()).collect();
+        let mut chosen = Vec::new();
+        if choose_clear_set(fish, &pools, open, &mut chosen) {
+            return Ok(chosen
+                .iter()
+                .zip(&pools)
+                .map(|(&i, pool)| SwimPath::new(&pool[i].params))
+                .collect());
         }
     }
     Err("found no set of paths that keeps the koi apart".into())
+}
+
+/// Draw random paths until one suits this koi swimming alone.
+fn draw_candidate(f: &Fish, cruise: &CruiseProgress, rng: &mut u64) -> Result<Candidate, Box<dyn Error>> {
+    // Lap speed in git-koi's cruise: about 4.6 px a frame for a full-size lap.
+    let target_length = 4.6 * f64::from(LOOP_FRAMES);
+    let frequencies: [[f64; 2]; 4] = [[1.0, 1.0], [1.0, 2.0], [2.0, 1.0], [2.0, 2.0]];
+    let pond = [POND_WIDTH as f64, POND_HEIGHT as f64];
+    let samples = (f.spine_points as f64 / CHECK_STEP_PIXELS).ceil() as usize + 1;
+    for _try in 0..100_000 {
+        let freq = frequencies[(next(rng) * frequencies.len() as f64) as usize];
+        let params = PathParams {
+            center: [pond[0] * (0.3 + 0.4 * next(rng)), pond[1] * (0.4 + 0.2 * next(rng))],
+            amplitude: [pond[0] * (0.12 + 0.3 * next(rng)), pond[1] * (0.12 + 0.3 * next(rng))],
+            freq,
+            phase: [TAU * next(rng), TAU * next(rng)],
+            reverse: next(rng) < 0.5,
+            start_fraction: next(rng),
+            stroke_offset: (next(rng) * f64::from(frame_count(Behavior::Cruise))) as u32,
+        };
+        // The path reaches center ± amplitude, so this keeps the whole koi in the pond.
+        if (0..2).any(|axis| {
+            params.center[axis] - params.amplitude[axis] < f.reach
+                || params.center[axis] + params.amplitude[axis] > pond[axis] - f.reach
+        }) {
+            continue;
+        }
+        let path = SwimPath::new(&params);
+        let ratio = path.length() / target_length;
+        if !(0.75..=1.3).contains(&ratio) || path.min_turn_radius() < 0.4 * f.spine_points as f64 {
+            continue;
+        }
+        let spines = (0..LOOP_FRAMES)
+            .step_by(CHECK_EVERY_FRAMES)
+            .map(|t| path.spine(cruise, t, samples, CHECK_STEP_PIXELS))
+            .collect();
+        return Ok(Candidate { params, spines });
+    }
+    Err("found no path that fits a koi in the pond".into())
+}
+
+/// Pick one candidate per koi, all clear of each other. `open` lists, for each koi, the
+/// candidates still clear of every koi chosen so far; a choice that leaves some later
+/// koi with none is undone at once.
+fn choose_clear_set(
+    fish: &[Fish],
+    pools: &[Vec<Candidate>],
+    open: Vec<Vec<usize>>,
+    chosen: &mut Vec<usize>,
+) -> bool {
+    let koi = chosen.len();
+    if koi == fish.len() {
+        return true;
+    }
+    for &i in &open[koi] {
+        let mut still_open = vec![Vec::new(); fish.len()];
+        let fits = (koi + 1..fish.len()).all(|other| {
+            still_open[other] = open[other]
+                .iter()
+                .copied()
+                .filter(|&j| stay_clear(&fish[koi], &pools[koi][i], &fish[other], &pools[other][j]))
+                .collect();
+            !still_open[other].is_empty()
+        });
+        if fits {
+            chosen.push(i);
+            if choose_clear_set(fish, pools, still_open, chosen) {
+                return true;
+            }
+            chosen.pop();
+        }
+    }
+    false
+}
+
+/// Whether two koi on these paths keep their distance in every checked frame.
+fn stay_clear(a: &Fish, a_path: &Candidate, b: &Fish, b_path: &Candidate) -> bool {
+    const GAP_PIXELS: f64 = 4.0;
+    let clearance = a.reach + b.reach + GAP_PIXELS;
+    a_path.spines.iter().zip(&b_path.spines).all(|(a_spine, b_spine)| {
+        // Heads this far apart cannot have touching bodies; skip the full check.
+        let bodies = CHECK_STEP_PIXELS * (a_spine.len() + b_spine.len()) as f64;
+        distance(a_spine[0], b_spine[0]) > clearance + bodies
+            || a_spine
+                .iter()
+                .all(|&p| b_spine.iter().all(|&q| distance(p, q) >= clearance))
+    })
 }
 
 fn blit(pond: &mut [[u8; 4]], tile: &[[u8; 4]], left: i32, top: i32) {
